@@ -1,4 +1,5 @@
 import logging
+import os
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -16,6 +17,7 @@ from app.schemas.phase2 import (
 
 logger = logging.getLogger("uvicorn.error")
 
+WEATHERAPI_FORECAST_URL = "https://api.weatherapi.com/v1/forecast.json"
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 OPEN_METEO_GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 CURRENT_VARIABLES = (
@@ -290,6 +292,189 @@ def _parse_daily_forecast(daily_block: dict[str, Any]) -> list[DailyForecastItem
     return items
 
 
+def _extract_next_12h_rain_chance(
+    hours: Any,
+    reference_epoch: Any,
+) -> float:
+    """Return max `chance_of_rain` across the next 12 hourly entries from WeatherAPI."""
+    if not isinstance(hours, list) or not hours:
+        return 0.0
+
+    try:
+        ref = int(reference_epoch)
+    except (TypeError, ValueError):
+        ref = None
+
+    if ref is not None:
+        upcoming = [
+            h
+            for h in hours
+            if isinstance(h, dict)
+            and isinstance(h.get("time_epoch"), (int, float))
+            and h["time_epoch"] >= ref
+        ]
+        window = upcoming[:12] if upcoming else hours[:12]
+    else:
+        window = hours[:12]
+
+    chances: list[float] = []
+    for entry in window:
+        if not isinstance(entry, dict):
+            continue
+        raw_val = entry.get("chance_of_rain")
+        if raw_val is None:
+            continue
+        try:
+            chances.append(float(raw_val))
+        except (TypeError, ValueError):
+            continue
+
+    return max(chances) if chances else 0.0
+
+
+async def _fetch_weatherapi(
+    http_client: httpx.AsyncClient,
+    *,
+    api_key: str,
+    lat: Optional[float],
+    lon: Optional[float],
+    location: Optional[str],
+    language: str,
+) -> WeatherResponse:
+    """Fetch current weather and 1-day forecast from WeatherAPI.com and map to WeatherResponse."""
+    query = location if location is not None else f"{lat},{lon}"
+    try:
+        response = await http_client.get(
+            WEATHERAPI_FORECAST_URL,
+            params={
+                "key": api_key,
+                "q": query,
+                "days": 1,
+                "aqi": "no",
+                "alerts": "no",
+            },
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except httpx.TimeoutException as exc:
+        logger.warning("WeatherAPI request timed out for query '%s'", query)
+        raise WeatherTimeoutError("Weather service timed out. Please try again.") from exc
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code
+        logger.warning("WeatherAPI returned HTTP %s for query '%s'", status_code, query)
+        if status_code == 429:
+            raise WeatherRateLimitError(
+                "Weather service is temporarily rate-limited."
+            ) from exc
+        if status_code == 400:
+            try:
+                err_body = exc.response.json()
+                err_code = (err_body.get("error") or {}).get("code")
+            except ValueError:
+                err_code = None
+            if err_code == 1006:
+                raise LocationNotFoundError(f"Location '{query}' was not found.") from exc
+        raise WeatherUpstreamError(
+            "Weather service returned an error. Please try again later."
+        ) from exc
+    except (httpx.RequestError, ValueError) as exc:
+        logger.warning(
+            "WeatherAPI request failed for query '%s' (%s): %s",
+            query,
+            type(exc).__name__,
+            exc,
+        )
+        raise WeatherUpstreamError(
+            "Unable to reach the weather service. Please try again later."
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise WeatherUpstreamError("Unexpected response format from WeatherAPI.")
+
+    raw_loc = payload.get("location")
+    raw_current = payload.get("current")
+    raw_forecast = payload.get("forecast")
+    forecast_days_list = raw_forecast.get("forecastday") if isinstance(raw_forecast, dict) else None
+    if (
+        not isinstance(raw_loc, dict)
+        or not isinstance(raw_current, dict)
+        or not isinstance(forecast_days_list, list)
+        or not forecast_days_list
+        or not isinstance(forecast_days_list[0], dict)
+    ):
+        raise WeatherUpstreamError("Incomplete weather data returned by WeatherAPI.")
+
+    first_day = forecast_days_list[0]
+    day_block = first_day.get("day") if isinstance(first_day.get("day"), dict) else {}
+    hours_block = first_day.get("hour")
+    reference_epoch = raw_current.get("last_updated_epoch") or raw_loc.get("localtime_epoch")
+    rain_chance_12h = _extract_next_12h_rain_chance(hours_block, reference_epoch)
+
+    try:
+        precip_mm = float(raw_current.get("precip_mm", 0.0) or 0.0)
+        current = CurrentWeatherConditions(
+            time=str(raw_current.get("last_updated") or raw_loc.get("localtime") or ""),
+            temperature_2m=float(raw_current["temp_c"]),
+            relative_humidity_2m=float(raw_current["humidity"]),
+            precipitation=precip_mm,
+            rain=precip_mm,
+            wind_speed_10m=float(raw_current["wind_kph"]),
+        )
+        resolved_location = WeatherLocation(
+            name=str(raw_loc.get("name") or location or ""),
+            latitude=float(raw_loc.get("lat", lat if lat is not None else 0.0)),
+            longitude=float(raw_loc.get("lon", lon if lon is not None else 0.0)),
+            country=raw_loc.get("country"),
+            admin1=raw_loc.get("region"),
+            timezone=raw_loc.get("tz_id"),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WeatherUpstreamError("Malformed weather values returned by WeatherAPI.") from exc
+
+    def _opt_float(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    forecast_items = [
+        DailyForecastItem(
+            date=str(first_day.get("date") or ""),
+            temperature_2m_max=_opt_float(day_block.get("maxtemp_c")),
+            temperature_2m_min=_opt_float(day_block.get("mintemp_c")),
+            precipitation_sum=_opt_float(day_block.get("totalprecip_mm")),
+            precipitation_probability_max=rain_chance_12h,
+            wind_speed_10m_max=_opt_float(day_block.get("maxwind_kph")),
+        )
+    ]
+
+    return WeatherResponse(
+        source="weatherapi",
+        location=resolved_location,
+        current_units=CurrentWeatherUnits(
+            time="iso8601",
+            temperature_2m="°C",
+            relative_humidity_2m="%",
+            precipitation="mm",
+            rain="mm",
+            wind_speed_10m="km/h",
+        ),
+        current=current,
+        forecast_units=DailyForecastUnits(
+            time="iso8601",
+            temperature_2m_max="°C",
+            temperature_2m_min="°C",
+            precipitation_sum="mm",
+            precipitation_probability_max="%",
+            wind_speed_10m_max="km/h",
+        ),
+        forecast=forecast_items,
+        advisory_notes=_build_advisory_notes(current, forecast_items, language),
+    )
+
+
 async def get_weather_advisory(
     *,
     lat: Optional[float] = None,
@@ -299,9 +484,10 @@ async def get_weather_advisory(
     forecast_days: int = 5,
     client: Optional[httpx.AsyncClient] = None,
 ) -> WeatherResponse:
-    """Fetch current weather and daily forecast from Open-Meteo and attach rule-based notes."""
+    """Fetch current weather and forecast (WeatherAPI if keyed, else Open-Meteo) with TTL caching."""
     validated_lat, validated_lon, validated_location = validate_weather_query(lat, lon, location)
     lang = "te" if language.strip().lower() == "te" else "en"
+    weather_api_key = os.getenv("WEATHER_API_KEY", "").strip()
     cache_key = _build_cache_key(validated_lat, validated_lon, validated_location, lang)
     cached_entry = _weather_cache.get(cache_key)
     now = time.monotonic()
@@ -311,6 +497,16 @@ async def get_weather_advisory(
         return cached_entry[1]
 
     async def _execute(http_client: httpx.AsyncClient) -> WeatherResponse:
+        if weather_api_key:
+            return await _fetch_weatherapi(
+                http_client,
+                api_key=weather_api_key,
+                lat=validated_lat,
+                lon=validated_lon,
+                location=validated_location,
+                language=lang,
+            )
+
         if validated_location is not None:
             resolved_location = await _geocode_location(http_client, validated_location)
         else:
