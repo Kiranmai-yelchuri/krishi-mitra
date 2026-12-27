@@ -27,6 +27,22 @@ function formatDate(isoOrDate) {
   return d.toISOString().split('T')[0]
 }
 
+function normalizeConfidence(value) {
+  if (typeof value === 'number' && !Number.isNaN(value)) {
+    const pct = value <= 1 ? Math.round(value * 100) : Math.round(value)
+    return Math.max(0, Math.min(100, pct))
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim().toLowerCase()
+    const num = Number(trimmed.replace('%', ''))
+    if (!Number.isNaN(num) && trimmed !== '') {
+      const pct = num <= 1 ? Math.round(num * 100) : Math.round(num)
+      return Math.max(0, Math.min(100, pct))
+    }
+  }
+  return 0
+}
+
 function mapHistoryItemToReport(item) {
   const diseases = Array.isArray(item?.possible_diseases)
     ? item.possible_diseases.filter(Boolean).map(String)
@@ -36,6 +52,8 @@ function mapHistoryItemToReport(item) {
     : []
   const primaryDisease = diseases[0] || item?.issue || item?.condition || '—'
   const advisory = item?.advisory_summary || item?.summary || ''
+  const rawConfidence =
+    item?.confidence ?? item?.confidence_score ?? item?.confidence_percent ?? 0
 
   return {
     id: item?.record_id || item?.id || `KM-${Date.now()}`,
@@ -44,7 +62,7 @@ function mapHistoryItemToReport(item) {
     growthStage: item?.growth_stage || item?.growthStage || '',
     date: formatDate(item?.created_at || item?.date),
     issue: primaryDisease,
-    confidence: typeof item?.confidence === 'number' ? item.confidence : 0,
+    confidence: normalizeConfidence(rawConfidence),
     imageQuality: item?.image_quality || item?.image_metadata?.quality || '',
     imageMetadata: item?.image_metadata || null,
     thumbnail: item?.thumbnail || '', // Raw image bytes are not stored in MongoDB
@@ -142,7 +160,7 @@ export function addReportFromDiagnosis(diagnosis, userId) {
     growthStage: diagnosis.growthStage || '',
     date: diagnosis.date,
     issue: diagnosis.condition,
-    confidence: diagnosis.confidence,
+    confidence: normalizeConfidence(diagnosis.confidence),
     imageQuality: diagnosis.imageQuality || '',
     thumbnail: diagnosis.thumbnail || '',
     summary: diagnosis.advisorySummary || diagnosis.summary || '',

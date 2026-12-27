@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from app.schemas.phase1 import ChatRequest, ChatResponse
 from app.services.observability import trace_endpoint
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error")
 
 router = APIRouter(tags=["Chat"])
 
@@ -51,13 +51,20 @@ def _run_rag_advisory(request: ChatRequest) -> ChatResponse:
             crop=normalized_crop,
         )
     except GroqConfigurationError as exc:
-        logger.error("RAG advisory unavailable: %s", exc)
+        logger.error("RAG advisory unavailable (%s): %s", type(exc).__name__, exc)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="RAG advisory service is not configured (missing GROQ_API_KEY).",
         ) from exc
     except FileNotFoundError as exc:
-        logger.warning("RAG index unavailable: %s", exc)
+        logger.error(
+            "RAG index unavailable for crop='%s' lang='%s' (%s): %s",
+            normalized_crop,
+            lang,
+            type(exc).__name__,
+            exc,
+            exc_info=True,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Knowledge base index is not available. Please contact the administrator.",
@@ -111,13 +118,27 @@ async def chat_advisory(request: ChatRequest) -> ChatResponse:
                     status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                     detail="RAG advisory service is not configured (missing GROQ_API_KEY).",
                 ) from exc
-            logger.warning("RAG advisory returned invalid output: %s", exc)
+            logger.error(
+                "RAG advisory returned invalid output for crop='%s' lang='%s' (%s): %s",
+                crop,
+                lang,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="AI advisory service returned an invalid response. Please try again.",
             ) from exc
         except Exception as exc:
-            logger.exception("RAG advisory failed: %s", exc)
+            logger.error(
+                "RAG advisory failed for crop='%s' lang='%s' (%s): %s",
+                crop,
+                lang,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="AI advisory service failed. Please try again later.",

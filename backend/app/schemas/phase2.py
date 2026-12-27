@@ -86,6 +86,7 @@ class HistoryRecord(BaseModel):
     growth_stage: Optional[str] = None
     visible_symptoms: list[str] = Field(default_factory=list)
     possible_diseases: list[str] = Field(default_factory=list)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     advisory_summary: str = ""
     image_metadata: ImageMetadata = Field(default_factory=ImageMetadata)
     language: str = "en"

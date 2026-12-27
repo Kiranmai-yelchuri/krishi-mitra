@@ -47,6 +47,9 @@ from ..schemas import Citation, DocumentChunk, RAGAdvisoryResponse, RetrievedChu
 
 logger = logging.getLogger(__name__)
 
+_AI_SERVICE_ROOT = Path(__file__).resolve().parents[1]
+_PROJECT_ROOT = _AI_SERVICE_ROOT.parent
+
 _MULTI_SPACE_RE = re.compile(r"[ \t]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+")
@@ -868,13 +871,45 @@ class RAGAdvisorService:
         self.knowledge_base = knowledge_base
         self.groq = groq_client or GroqClientWrapper(self.settings)
         self.obs = observability or ObservabilityClient(self.settings)
-        self.index_dir = Path(index_dir) if index_dir else self.settings.agriculture_index_dir
+        if index_dir:
+            raw_index_dir = Path(index_dir)
+            self.index_dir = (
+                raw_index_dir if raw_index_dir.is_absolute() else _PROJECT_ROOT / raw_index_dir
+            )
+        else:
+            self.index_dir = self.settings.agriculture_index_dir
         self._index: RagIndex | None = index
 
     def get_index(self) -> RagIndex:
-        """Return loaded RagIndex, loading lazily from disk if needed."""
+        """Return loaded RagIndex, loading from disk or auto-building from KB if missing."""
         if self._index is None:
-            self._index = RagIndex.load(self.index_dir)
+            try:
+                self._index = RagIndex.load(self.index_dir)
+            except FileNotFoundError as load_exc:
+                kb_dir = self.settings.agriculture_kb_dir
+                logger.warning(
+                    "RAG index not found at '%s' (%s); building from knowledge base '%s'.",
+                    self.index_dir,
+                    load_exc,
+                    kb_dir,
+                )
+                built = RagIndex.build_from_directory(
+                    kb_dir,
+                    knowledge_base=self.knowledge_base,
+                    chunk_size=self.settings.rag_chunk_size,
+                    chunk_overlap=self.settings.rag_chunk_overlap,
+                )
+                try:
+                    built.save(self.index_dir)
+                    logger.info("Saved auto-built RAG index to '%s'.", self.index_dir)
+                except Exception as save_exc:
+                    logger.warning(
+                        "Could not persist auto-built RAG index to '%s' (%s): %s",
+                        self.index_dir,
+                        type(save_exc).__name__,
+                        save_exc,
+                    )
+                self._index = built
         return self._index
 
     def retrieve(

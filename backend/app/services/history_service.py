@@ -36,6 +36,17 @@ def validate_record_id(record_id: str) -> ObjectId:
         ) from exc
 
 
+def _normalize_confidence_value(value: Any) -> float:
+    """Normalize stored confidence to a safe float in [0.0, 1.0]."""
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if numeric > 1.0:
+        numeric = numeric / 100.0
+    return max(0.0, min(1.0, numeric))
+
+
 def serialize_history_record(doc: dict[str, Any]) -> HistoryRecord:
     """Convert a MongoDB history document to a JSON-safe Pydantic model."""
     raw_meta = doc.get("image_metadata")
@@ -48,6 +59,11 @@ def serialize_history_record(doc: dict[str, Any]) -> HistoryRecord:
         if isinstance(raw_meta, dict)
         else ImageMetadata()
     )
+    raw_confidence = (
+        doc.get("confidence")
+        if doc.get("confidence") is not None
+        else doc.get("confidence_score")
+    )
     return HistoryRecord(
         record_id=str(doc["_id"]),
         user_id=str(doc["user_id"]),
@@ -55,6 +71,7 @@ def serialize_history_record(doc: dict[str, Any]) -> HistoryRecord:
         growth_stage=doc.get("growth_stage"),
         visible_symptoms=list(doc.get("visible_symptoms") or []),
         possible_diseases=list(doc.get("possible_diseases") or []),
+        confidence=_normalize_confidence_value(raw_confidence),
         advisory_summary=str(doc.get("advisory_summary") or ""),
         image_metadata=meta,
         language=str(doc.get("language") or "en"),
@@ -72,6 +89,7 @@ async def save_diagnosis_record(
     advisory_summary: str,
     image_metadata: ImageMetadata,
     language: str,
+    confidence: float = 0.0,
 ) -> Optional[HistoryRecord]:
     """Persist safe diagnosis metadata (never raw image bytes). Fails gracefully if DB is down.
 
@@ -88,6 +106,7 @@ async def save_diagnosis_record(
         "growth_stage": growth_stage,
         "visible_symptoms": list(visible_symptoms),
         "possible_diseases": list(possible_diseases),
+        "confidence": _normalize_confidence_value(confidence),
         "advisory_summary": advisory_summary,
         "image_metadata": image_metadata.model_dump(),
         "language": language,

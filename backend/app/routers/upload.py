@@ -490,6 +490,7 @@ async def upload_crop_image(
                 growth_stage=growth_stage.strip() if growth_stage and growth_stage.strip() else None,
                 visible_symptoms=response.visible_symptoms,
                 possible_diseases=response.possible_diseases,
+                confidence=response.confidence,
                 advisory_summary=response.advisory_summary,
                 image_metadata=ImageMetadata(
                     filename=filename or None,

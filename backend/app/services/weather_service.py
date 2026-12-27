@@ -1,4 +1,6 @@
 import logging
+import time
+from datetime import datetime, timezone
 from typing import Any, Optional
 
 import httpx
@@ -24,6 +26,73 @@ DAILY_VARIABLES = (
     "precipitation_probability_max,wind_speed_10m_max"
 )
 DEFAULT_TIMEOUT_SECONDS = 10.0
+WEATHER_CACHE_TTL_SECONDS = 25 * 60  # 25 minutes
+
+# In-memory cache: key -> (monotonic_timestamp, WeatherResponse)
+_weather_cache: dict[str, tuple[float, WeatherResponse]] = {}
+
+
+def _build_cache_key(
+    lat: Optional[float],
+    lon: Optional[float],
+    location: Optional[str],
+    language: str,
+) -> str:
+    if location is not None:
+        normalized_loc = " ".join(location.strip().lower().split())
+        return f"loc:{normalized_loc}|lang:{language}"
+    assert lat is not None and lon is not None
+    return f"coords:{round(lat, 3)},{round(lon, 3)}|lang:{language}"
+
+
+def _build_rate_limit_fallback(
+    *,
+    lat: Optional[float],
+    lon: Optional[float],
+    location: Optional[str],
+    language: str,
+) -> WeatherResponse:
+    """Return a clean fallback WeatherResponse when Open-Meteo returns HTTP 429 and no cache exists."""
+    is_te = language == "te"
+    note = (
+        "వాతావరణ సేవ తాత్కాలికంగా పరిమితిలో ఉంది (HTTP 429). దయచేసి కొన్ని నిమిషాల తర్వాత మళ్లీ ప్రయత్నించండి."
+        if is_te
+        else "Weather data is temporarily rate-limited (HTTP 429). Please retry in a few minutes."
+    )
+    return WeatherResponse(
+        source="open-meteo-fallback",
+        location=WeatherLocation(
+            name=location or "Selected Location",
+            latitude=lat if lat is not None else 0.0,
+            longitude=lon if lon is not None else 0.0,
+        ),
+        current_units=CurrentWeatherUnits(
+            time="iso8601",
+            temperature_2m="°C",
+            relative_humidity_2m="%",
+            precipitation="mm",
+            rain="mm",
+            wind_speed_10m="km/h",
+        ),
+        current=CurrentWeatherConditions(
+            time=datetime.now(timezone.utc).isoformat(),
+            temperature_2m=0.0,
+            relative_humidity_2m=0.0,
+            precipitation=0.0,
+            rain=0.0,
+            wind_speed_10m=0.0,
+        ),
+        forecast_units=DailyForecastUnits(
+            time="iso8601",
+            temperature_2m_max="°C",
+            temperature_2m_min="°C",
+            precipitation_sum="mm",
+            precipitation_probability_max="%",
+            wind_speed_10m_max="km/h",
+        ),
+        forecast=[],
+        advisory_notes=[note],
+    )
 
 
 class WeatherValidationError(Exception):
@@ -40,6 +109,10 @@ class WeatherTimeoutError(Exception):
 
 class WeatherUpstreamError(Exception):
     """Raised when Open-Meteo returns an error status or unexpected payload."""
+
+
+class WeatherRateLimitError(WeatherUpstreamError):
+    """Raised when Open-Meteo returns HTTP 429 Too Many Requests."""
 
 
 def validate_weather_query(
@@ -146,6 +219,10 @@ async def _fetch_json(
             exc.response.status_code,
             url,
         )
+        if exc.response.status_code == 429:
+            raise WeatherRateLimitError(
+                "Weather service is temporarily rate-limited."
+            ) from exc
         raise WeatherUpstreamError(
             "Weather service returned an error. Please try again later."
         ) from exc
@@ -225,6 +302,13 @@ async def get_weather_advisory(
     """Fetch current weather and daily forecast from Open-Meteo and attach rule-based notes."""
     validated_lat, validated_lon, validated_location = validate_weather_query(lat, lon, location)
     lang = "te" if language.strip().lower() == "te" else "en"
+    cache_key = _build_cache_key(validated_lat, validated_lon, validated_location, lang)
+    cached_entry = _weather_cache.get(cache_key)
+    now = time.monotonic()
+
+    if cached_entry is not None and (now - cached_entry[0]) < WEATHER_CACHE_TTL_SECONDS:
+        logger.info("Serving cached weather response for key '%s'.", cache_key)
+        return cached_entry[1]
 
     async def _execute(http_client: httpx.AsyncClient) -> WeatherResponse:
         if validated_location is not None:
@@ -319,8 +403,29 @@ async def get_weather_advisory(
             advisory_notes=_build_advisory_notes(current, forecast_items, lang),
         )
 
-    if client is not None:
-        return await _execute(client)
+    try:
+        if client is not None:
+            result = await _execute(client)
+        else:
+            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS) as owned_client:
+                result = await _execute(owned_client)
+    except WeatherRateLimitError:
+        if cached_entry is not None:
+            logger.warning(
+                "Open-Meteo returned HTTP 429; returning stale cached weather for key '%s'.",
+                cache_key,
+            )
+            return cached_entry[1]
+        logger.warning(
+            "Open-Meteo returned HTTP 429 with no cached reading for key '%s'; returning fallback.",
+            cache_key,
+        )
+        return _build_rate_limit_fallback(
+            lat=validated_lat,
+            lon=validated_lon,
+            location=validated_location,
+            language=lang,
+        )
 
-    async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS) as owned_client:
-        return await _execute(owned_client)
+    _weather_cache[cache_key] = (time.monotonic(), result)
+    return result
