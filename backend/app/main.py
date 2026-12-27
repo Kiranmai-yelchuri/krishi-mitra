@@ -1,7 +1,10 @@
 from contextlib import asynccontextmanager
+import os
+import secrets
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.config import settings
@@ -42,6 +45,21 @@ app.include_router(history.router)
 app.include_router(schemes.router)
 
 Instrumentator().instrument(app).expose(app)
+
+
+@app.middleware("http")
+async def protect_metrics(request: Request, call_next):
+    if request.url.path == "/metrics":
+        metrics_token = os.getenv("METRICS_TOKEN", "").strip()
+        if metrics_token:
+            auth_header = request.headers.get("authorization", "")
+            expected = f"Bearer {metrics_token}"
+            if not secrets.compare_digest(auth_header, expected):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Unauthorized"},
+                )
+    return await call_next(request)
 
 
 @app.get("/health", tags=["Health"])
