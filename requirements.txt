@@ -25,3 +25,5 @@ python-multipart>=0.0.9
 # Testing & sample PDF generation
 pytest>=8.0.0
 reportlab>=4.0.0
+
+tenacity
