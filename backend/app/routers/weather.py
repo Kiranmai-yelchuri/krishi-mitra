@@ -20,14 +20,18 @@ async def get_weather(
     lon: Optional[float] = Query(default=None, description="Longitude between -180 and 180"),
     location: Optional[str] = Query(default=None, description="Place name for geocoding"),
     language: str = Query(default="en", description="Advisory notes language ('en' or 'te')"),
+    crop: Optional[str] = Query(default=None, description="Crop name for tailored alert"),
+    growth_stage: Optional[str] = Query(default=None, description="Crop growth stage for tailored alert"),
 ) -> WeatherResponse:
-    """Return current Open-Meteo conditions, daily forecast, and rule-based advisory notes."""
+    """Return current weather conditions, daily forecast, and advisory notes."""
     try:
         return await get_weather_advisory(
             lat=lat,
             lon=lon,
             location=location,
             language=language,
+            crop=crop,
+            growth_stage=growth_stage,
         )
     except WeatherValidationError as exc:
         raise HTTPException(

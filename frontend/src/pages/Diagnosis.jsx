@@ -11,6 +11,25 @@ import SymptomForm from '../components/diagnosis/SymptomForm'
 import DiagnosisResult from '../components/diagnosis/DiagnosisResult'
 import { useToast } from '../components/common/Toast'
 
+const DEMO_IMAGES = [
+  {
+    filename: 'chilli_anthracnose.jpg',
+    label: { en: 'Chilli — Anthracnose', te: 'మిర్చి — ఆంథ్రాక్నోస్' },
+  },
+  {
+    filename: 'chilli_leaf_curl.jpg',
+    label: { en: 'Chilli — Leaf Curl', te: 'మిర్చి — ఆకు ముడత' },
+  },
+  {
+    filename: 'cotton_bacterial_blight.jpg',
+    label: { en: 'Cotton — Bacterial Blight', te: 'పత్తి — బ్యాక్టీరియల్ బ్లైట్' },
+  },
+  {
+    filename: 'tomato_early_blight.jpg',
+    label: { en: 'Tomato — Early Blight', te: 'టమాటా — ఎర్లీ బ్లైట్' },
+  },
+]
+
 export default function Diagnosis() {
   const { language, t } = useLanguage()
   const { showToast } = useToast()
@@ -20,6 +39,7 @@ export default function Diagnosis() {
   const [cropType, setCropType] = useState('Rice')
   const [symptoms, setSymptoms] = useState('')
   const [isAnalyzing, setIsAnalyzing] = useState(false)
+  const [loadingDemo, setLoadingDemo] = useState('')
   const [error, setError] = useState('')
   const [result, setResult] = useState(null)
 
@@ -32,6 +52,38 @@ export default function Diagnosis() {
     setPreviewUrl(url)
     return () => URL.revokeObjectURL(url)
   }, [imageFile])
+
+  const handleImageSelect = (file) => {
+    setImageFile(file)
+    setError('')
+    setResult(null)
+  }
+
+  const handleSelectDemoImage = async (demo) => {
+    if (isAnalyzing || loadingDemo) return
+    setLoadingDemo(demo.filename)
+    setError('')
+    try {
+      const response = await fetch(`/demo-images/${demo.filename}`)
+      if (!response.ok) {
+        throw new Error(`Failed to load demo image (${response.status}).`)
+      }
+      const blob = await response.blob()
+      const file = new File([blob], demo.filename, {
+        type: blob.type || 'image/jpeg',
+      })
+      handleImageSelect(file)
+    } catch (err) {
+      const message =
+        language === 'te'
+          ? 'డెమో ఫోటోను లోడ్ చేయలేకపోయాము. దయచేసి మళ్లీ ప్రయత్నించండి.'
+          : err.message || 'Unable to load demo image. Please try again.'
+      setError(message)
+      showToast(message, 'error')
+    } finally {
+      setLoadingDemo('')
+    }
+  }
 
   const handleAnalyze = async () => {
     setError('')
@@ -83,10 +135,7 @@ export default function Diagnosis() {
             <h2 className="text-sm font-semibold text-gray-900 mb-2">{t.diagnosis.uploadLabel}</h2>
             {!imageFile ? (
               <ImageUploader
-                onImageSelect={(file) => {
-                  setImageFile(file)
-                  setError('')
-                }}
+                onImageSelect={handleImageSelect}
                 disabled={isAnalyzing}
               />
             ) : (
@@ -100,6 +149,49 @@ export default function Diagnosis() {
                 disabled={isAnalyzing}
               />
             )}
+
+            {/* Try a Demo Image */}
+            <div className="mt-4 pt-3.5 border-t border-[#E6E2D3]">
+              <p className="text-xs font-semibold text-gray-600 mb-2.5">
+                {language === 'te' ? 'డెమో ఫోటోను ప్రయత్నించండి' : 'Try a Demo Image'}
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                {DEMO_IMAGES.map((demo) => {
+                  const isSelected = imageFile?.name === demo.filename
+                  const isLoadingThis = loadingDemo === demo.filename
+                  return (
+                    <button
+                      key={demo.filename}
+                      type="button"
+                      onClick={() => handleSelectDemoImage(demo)}
+                      disabled={isAnalyzing || Boolean(loadingDemo)}
+                      className={`group rounded-xl border p-1.5 text-left transition-all duration-150 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                        isSelected
+                          ? 'border-[#1B4332] bg-[#E9F2EC]/70 ring-1 ring-[#1B4332]/25'
+                          : 'border-[#E6E2D3] bg-[#FAFAF5] hover:border-[#1B4332]/50 hover:bg-[#E9F2EC]/40'
+                      }`}
+                    >
+                      <div className="relative aspect-[4/3] w-full overflow-hidden rounded-lg bg-[#E6E2D3]/40">
+                        <img
+                          src={`/demo-images/${demo.filename}`}
+                          alt={demo.label[language] || demo.label.en}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition-transform duration-150 group-hover:scale-105"
+                        />
+                        {isLoadingThis && (
+                          <div className="absolute inset-0 flex items-center justify-center bg-black/35">
+                            <Loader2 className="h-4 w-4 animate-spin text-white" />
+                          </div>
+                        )}
+                      </div>
+                      <span className="mt-1.5 block text-[11px] font-medium leading-tight text-gray-700 group-hover:text-[#143A26] line-clamp-2">
+                        {demo.label[language] || demo.label.en}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
           </div>
 
           <CropSelector value={cropType} onChange={setCropType} disabled={isAnalyzing} />

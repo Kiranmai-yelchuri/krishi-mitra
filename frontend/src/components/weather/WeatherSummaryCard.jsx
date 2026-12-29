@@ -18,7 +18,7 @@ export default function WeatherSummaryCard({ crop = 'Tomato' }) {
     setIsLoading(true)
     setHasError(false)
 
-    fetchBackendWeather(location.name.en, language)
+    fetchBackendWeather(location.name.en, language, { crop })
       .then((data) => {
         if (active) setWeather(data)
       })
@@ -32,10 +32,12 @@ export default function WeatherSummaryCard({ crop = 'Tomato' }) {
     return () => {
       active = false
     }
-  }, [location, language])
+  }, [location, language, crop])
 
   const localizedCrop = localizeCropName(crop === 'Chilli' ? 'Chili' : crop, language)
-  const topAlert = weather ? buildCropAlerts(weather, localizedCrop, null, language)[0] : null
+  const topAlert = weather
+    ? weather.cropAlerts?.[0] || buildCropAlerts(weather, localizedCrop, null, language)[0]
+    : null
   const isOk = topAlert?.severity === 'ok'
 
   return (

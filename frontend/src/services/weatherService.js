@@ -2,13 +2,23 @@ import { apiRequest } from './api'
 
 /**
  * Fetches live weather & advisories from the FastAPI backend:
- * GET /weather?location=<name>&language=<en|te>
+ * GET /weather?location=<name>&language=<en|te>&crop=<crop>&growth_stage=<stage>
  */
-export async function fetchBackendWeather(locationName = 'Vijayawada', language = 'en') {
+export async function fetchBackendWeather(
+  locationName = 'Vijayawada',
+  language = 'en',
+  { crop = '', growthStage = '' } = {}
+) {
   const params = new URLSearchParams({
     location: locationName,
     language: language === 'te' ? 'te' : 'en',
   })
+  if (crop && String(crop).trim()) {
+    params.set('crop', String(crop).trim())
+  }
+  if (growthStage && String(growthStage).trim()) {
+    params.set('growth_stage', String(growthStage).trim())
+  }
 
   try {
     const data = await apiRequest(`/weather?${params.toString()}`, {
@@ -18,6 +28,21 @@ export async function fetchBackendWeather(locationName = 'Vijayawada', language 
 
     const current = data?.current || {}
     const rainChance = data?.forecast?.[0]?.precipitation_probability_max ?? 0
+    const cropAlerts = Array.isArray(data?.crop_alerts)
+      ? data.crop_alerts
+          .filter((a) => a && a.title && a.message)
+          .map((a, idx) => ({
+            id: `rag-alert-${idx}`,
+            title: String(a.title),
+            body: String(a.message),
+            message: String(a.message),
+            shortLabel: String(a.title),
+            severity:
+              a.severity === 'warning' || a.severity === 'caution' || a.severity === 'ok'
+                ? a.severity
+                : 'caution',
+          }))
+      : []
 
     return {
       locationName: data?.location?.name || locationName,
@@ -28,6 +53,7 @@ export async function fetchBackendWeather(locationName = 'Vijayawada', language 
       advisoryNotes: Array.isArray(data?.advisory_notes)
         ? data.advisory_notes.filter(Boolean).map(String)
         : [],
+      cropAlerts,
       fetchedAt: new Date().toLocaleTimeString(language === 'te' ? 'te-IN' : 'en-IN', {
         hour: '2-digit',
         minute: '2-digit',

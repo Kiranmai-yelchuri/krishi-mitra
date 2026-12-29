@@ -347,14 +347,17 @@ export default function WeatherAlerts({ crop: initialCrop = 'Tomato', language: 
     setIsLoading(true)
     setError('')
     try {
-      const result = await fetchBackendWeather(selectedLocation.name.en, language)
+      const result = await fetchBackendWeather(selectedLocation.name.en, language, {
+        crop: selectedCrop,
+        growthStage: selectedStage,
+      })
       setWeather(result)
     } catch (err) {
       setError(err?.message || copy.errorBody)
     } finally {
       setIsLoading(false)
     }
-  }, [selectedLocation, language, copy.errorBody])
+  }, [selectedLocation, selectedCrop, selectedStage, language, copy.errorBody])
 
   useEffect(() => {
     loadWeather()
@@ -367,6 +370,9 @@ export default function WeatherAlerts({ crop: initialCrop = 'Tomato', language: 
 
   const alerts = useMemo(() => {
     if (!weather) return []
+    if (Array.isArray(weather.cropAlerts) && weather.cropAlerts.length > 0) {
+      return weather.cropAlerts
+    }
     return buildCropAlerts(weather, localizedCrop, selectedStage, language)
   }, [weather, localizedCrop, selectedStage, language])
 

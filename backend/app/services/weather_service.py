@@ -1,16 +1,20 @@
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Optional
 
 import httpx
+from fastapi.concurrency import run_in_threadpool
 
 from app.schemas.phase2 import (
     CurrentWeatherConditions,
     CurrentWeatherUnits,
     DailyForecastItem,
     DailyForecastUnits,
+    WeatherCropAlert,
     WeatherLocation,
     WeatherResponse,
 )
@@ -29,9 +33,174 @@ DAILY_VARIABLES = (
 )
 DEFAULT_TIMEOUT_SECONDS = 10.0
 WEATHER_CACHE_TTL_SECONDS = 25 * 60  # 25 minutes
+ADVISORY_CACHE_TTL_SECONDS = 25 * 60  # 25 minutes
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+_VALID_ALERT_SEVERITIES = {"warning", "caution", "ok"}
+
+_WEATHER_ALERT_SYSTEM_PROMPT = """You are KrishiMitra's agricultural weather-alert advisor.
+Generate ONE concise, farmer-friendly alert for the specified crop and growth stage based on the live weather readings and reference excerpts.
+
+STRICT RULES:
+1. Only mention diseases, pests, or physiological risks that genuinely affect the requested `{crop}` during the `{growth_stage}` stage (e.g., never mention tomato Early Blight for Cotton, and never mention cotton lint staining for Chilli).
+2. Ground your advice in the provided reference excerpts when available. Do NOT invent chemical dosages.
+3. Keep `title` short (4-9 words) and crop-specific.
+4. Keep `message` to exactly 2 concise sentences: sentence 1 explains the weather-driven risk for this crop and stage; sentence 2 gives concrete preventive action.
+5. Set `severity` to exactly one of: "warning" (high risk), "caution" (moderate risk), or "ok" (favorable conditions).
+6. Output ONLY a valid JSON object matching this exact schema:
+{
+  "title": "Short crop-specific alert headline",
+  "message": "Two concise sentences giving the risk and concrete preventive action.",
+  "severity": "warning"
+}
+7. Write `title` and `message` strictly in the requested language (natural Telugu script when language is Telugu, English otherwise). Keep JSON keys and `severity` exact English values.
+"""
 
 # In-memory cache: key -> (monotonic_timestamp, WeatherResponse)
 _weather_cache: dict[str, tuple[float, WeatherResponse]] = {}
+# Separate in-memory cache for RAG+LLM crop advisories:
+# (location_key, crop_lower, stage_lower, lang) -> (monotonic_timestamp, list[WeatherCropAlert])
+_advisory_cache: dict[tuple[str, str, str, str], tuple[float, list[WeatherCropAlert]]] = {}
+
+
+def _ensure_project_root_on_path() -> None:
+    root_str = str(PROJECT_ROOT)
+    if root_str not in sys.path:
+        sys.path.insert(0, root_str)
+
+
+def _normalize_location_key(
+    lat: Optional[float],
+    lon: Optional[float],
+    location: Optional[str],
+) -> str:
+    if location is not None:
+        return " ".join(location.strip().lower().split())
+    assert lat is not None and lon is not None
+    return f"{round(lat, 3)},{round(lon, 3)}"
+
+
+def _normalize_crop_for_rag(crop: str) -> str:
+    cleaned = crop.strip().lower()
+    return "chilli" if cleaned == "chili" else cleaned
+
+
+def _generate_crop_advisory_sync(
+    *,
+    weather: WeatherResponse,
+    crop: str,
+    growth_stage: str,
+    language: str,
+) -> list[WeatherCropAlert]:
+    """Generate a crop- and growth-stage-specific alert using RAGAdvisorService + Groq LLM."""
+    _ensure_project_root_on_path()
+
+    try:
+        from ai_service.groq_client import (
+            GroqClientWrapper,
+            GroqConfigurationError,
+            extract_json_object,
+        )
+        from ai_service.modules.rag_pipeline import RAGAdvisorService
+    except Exception as exc:
+        logger.warning("RAG/Groq modules unavailable for weather alert (%s): %s", type(exc).__name__, exc)
+        return []
+
+    temp = round(weather.current.temperature_2m, 1)
+    humidity = round(weather.current.relative_humidity_2m, 1)
+    wind = round(weather.current.wind_speed_10m, 1)
+    rain_chance = round(
+        float(weather.forecast[0].precipitation_probability_max or 0.0)
+        if weather.forecast
+        else 0.0,
+        1,
+    )
+
+    rag_query = (
+        f"{crop} {growth_stage} disease risk and preventive measures for "
+        f"temperature {temp}C, humidity {humidity}%, rain chance {rain_chance}%, wind {wind} km/h"
+    )
+
+    try:
+        groq_client = GroqClientWrapper()
+    except GroqConfigurationError as exc:
+        logger.warning("Skipping LLM weather advisory (%s): %s", type(exc).__name__, exc)
+        return []
+
+    context_excerpts: list[str] = []
+    try:
+        advisor = RAGAdvisorService(groq_client=groq_client)
+        retrieved = advisor.retrieve(
+            rag_query,
+            top_k=3,
+            crop=_normalize_crop_for_rag(crop),
+        )
+        for item in retrieved:
+            snippet = " ".join(item.chunk.text.split())[:500]
+            context_excerpts.append(
+                f"[{item.source_id}] ({item.chunk.source_title}, p.{item.chunk.page_number}): {snippet}"
+            )
+    except Exception as exc:
+        logger.warning(
+            "RAG retrieval skipped for weather alert crop='%s' stage='%s' (%s): %s",
+            crop,
+            growth_stage,
+            type(exc).__name__,
+            exc,
+        )
+
+    lang_label = "Telugu (తెలుగు script)" if language == "te" else "English"
+    context_block = (
+        "\n".join(context_excerpts)
+        if context_excerpts
+        else "No reference excerpts retrieved; rely strictly on verified agronomy for this crop and stage."
+    )
+    user_prompt = (
+        f"Output language: {lang_label}\n"
+        f"Crop: {crop}\n"
+        f"Growth stage: {growth_stage}\n"
+        f"Live weather: temperature={temp}C, humidity={humidity}%, "
+        f"rain_chance_12h={rain_chance}%, wind_speed={wind} km/h\n\n"
+        f"Reference excerpts:\n{context_block}"
+    )
+
+    try:
+        raw_response = groq_client.chat_completion(
+            model=groq_client.settings.groq_llm_model,
+            messages=[
+                {"role": "system", "content": _WEATHER_ALERT_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            max_tokens=512,
+            json_mode=True,
+        )
+        parsed = extract_json_object(raw_response)
+    except Exception as exc:
+        logger.warning(
+            "LLM weather advisory generation failed for crop='%s' stage='%s' (%s): %s",
+            crop,
+            growth_stage,
+            type(exc).__name__,
+            exc,
+        )
+        return []
+
+    title = str(parsed.get("title") or "").strip()
+    message = str(parsed.get("message") or "").strip()
+    severity = str(parsed.get("severity") or "caution").strip().lower()
+    if severity not in _VALID_ALERT_SEVERITIES:
+        severity = "caution"
+
+    if not title or not message:
+        logger.warning(
+            "LLM weather advisory missing title/message for crop='%s' stage='%s'.",
+            crop,
+            growth_stage,
+        )
+        return []
+
+    return [WeatherCropAlert(title=title, message=message, severity=severity)]
 
 
 def _build_cache_key(
@@ -481,6 +650,8 @@ async def get_weather_advisory(
     lon: Optional[float] = None,
     location: Optional[str] = None,
     language: str = "en",
+    crop: Optional[str] = None,
+    growth_stage: Optional[str] = None,
     forecast_days: int = 5,
     client: Optional[httpx.AsyncClient] = None,
 ) -> WeatherResponse:
@@ -492,9 +663,10 @@ async def get_weather_advisory(
     cached_entry = _weather_cache.get(cache_key)
     now = time.monotonic()
 
+    result: Optional[WeatherResponse] = None
     if cached_entry is not None and (now - cached_entry[0]) < WEATHER_CACHE_TTL_SECONDS:
         logger.info("Serving cached weather response for key '%s'.", cache_key)
-        return cached_entry[1]
+        result = cached_entry[1]
 
     async def _execute(http_client: httpx.AsyncClient) -> WeatherResponse:
         if weather_api_key:
@@ -599,29 +771,67 @@ async def get_weather_advisory(
             advisory_notes=_build_advisory_notes(current, forecast_items, lang),
         )
 
-    try:
-        if client is not None:
-            result = await _execute(client)
+    if result is None:
+        try:
+            if client is not None:
+                result = await _execute(client)
+            else:
+                async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS) as owned_client:
+                    result = await _execute(owned_client)
+        except WeatherRateLimitError:
+            if cached_entry is not None:
+                logger.warning(
+                    "Open-Meteo returned HTTP 429; returning stale cached weather for key '%s'.",
+                    cache_key,
+                )
+                result = cached_entry[1]
+            else:
+                logger.warning(
+                    "Open-Meteo returned HTTP 429 with no cached reading for key '%s'; returning fallback.",
+                    cache_key,
+                )
+                return _build_rate_limit_fallback(
+                    lat=validated_lat,
+                    lon=validated_lon,
+                    location=validated_location,
+                    language=lang,
+                )
         else:
-            async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT_SECONDS) as owned_client:
-                result = await _execute(owned_client)
-    except WeatherRateLimitError:
-        if cached_entry is not None:
-            logger.warning(
-                "Open-Meteo returned HTTP 429; returning stale cached weather for key '%s'.",
-                cache_key,
-            )
-            return cached_entry[1]
-        logger.warning(
-            "Open-Meteo returned HTTP 429 with no cached reading for key '%s'; returning fallback.",
-            cache_key,
-        )
-        return _build_rate_limit_fallback(
-            lat=validated_lat,
-            lon=validated_lon,
-            location=validated_location,
-            language=lang,
-        )
+            _weather_cache[cache_key] = (time.monotonic(), result)
 
-    _weather_cache[cache_key] = (time.monotonic(), result)
+    cleaned_crop = (crop or "").strip()
+    cleaned_stage = (growth_stage or "").strip() or "vegetative"
+    if cleaned_crop and result.source != "open-meteo-fallback":
+        location_key = _normalize_location_key(validated_lat, validated_lon, validated_location)
+        advisory_key = (location_key, cleaned_crop.lower(), cleaned_stage.lower(), lang)
+        cached_advisory = _advisory_cache.get(advisory_key)
+        adv_now = time.monotonic()
+        if (
+            cached_advisory is not None
+            and (adv_now - cached_advisory[0]) < ADVISORY_CACHE_TTL_SECONDS
+        ):
+            logger.info("Serving cached weather advisory for key %s.", advisory_key)
+            crop_alerts = cached_advisory[1]
+        else:
+            try:
+                crop_alerts = await run_in_threadpool(
+                    _generate_crop_advisory_sync,
+                    weather=result,
+                    crop=cleaned_crop,
+                    growth_stage=cleaned_stage,
+                    language=lang,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Unexpected error generating crop weather advisory for %s (%s): %s",
+                    advisory_key,
+                    type(exc).__name__,
+                    exc,
+                )
+                crop_alerts = []
+            if crop_alerts:
+                _advisory_cache[advisory_key] = (time.monotonic(), crop_alerts)
+        if crop_alerts:
+            return result.model_copy(update={"crop_alerts": crop_alerts})
+
     return result

@@ -58,6 +58,14 @@ class DailyForecastItem(BaseModel):
     wind_speed_10m_max: Optional[float] = None
 
 
+class WeatherCropAlert(BaseModel):
+    """Crop- and growth-stage-specific alert generated via RAG + LLM."""
+
+    title: str
+    message: str
+    severity: str = "caution"
+
+
 class WeatherResponse(BaseModel):
     source: str = "open-meteo"
     location: WeatherLocation
@@ -66,6 +74,7 @@ class WeatherResponse(BaseModel):
     forecast_units: DailyForecastUnits
     forecast: list[DailyForecastItem] = Field(default_factory=list)
     advisory_notes: list[str] = Field(default_factory=list)
+    crop_alerts: list[WeatherCropAlert] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
